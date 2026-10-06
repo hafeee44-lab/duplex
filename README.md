@@ -36,7 +36,8 @@ Two things go wrong, and they're easy to confuse:
    your printer does with a re-fed sheet.
 2. **Scale** — the two sides print at different sizes, because they were cropped differently.
 
-Duplex fixes the first by construction and gives you the tools to see and fix the second.
+Duplex fixes the first by construction. It fixes the second at the source, with a four-corner
+crop, and gives you the tools to see and fix whatever is left.
 
 ## How it works
 
@@ -45,6 +46,18 @@ sheet and the back goes to `210 − 85.6 − 18 = 106.4 mm`. Flip the paper and 
 exactly on top of each other. The mirror is its own inverse, so you can drag either face and the
 other follows. Change the paper and the arithmetic changes with it — the sheet is a variable,
 not a constant baked into the layout.
+
+**Each side is cropped by its corners, not by a box.** A card photographed at a slight angle, or
+squashed by a scanner app, is no longer 85.6 : 54 in the photo. An aspect-locked crop box can only
+grow evenly, so fitting it to that card overshoots one axis or cuts the other, and that side prints
+at a different size from its partner. Instead you drag each of four corners onto the card's own
+corner, and those four points are warped onto exactly 85.6 × 54 mm. A tilted, angled or squashed
+photo comes out the same size as its other side, because both are defined by the card's real edges.
+
+![Four-corner crop](https://raw.githubusercontent.com/hafeee44-lab/duplex/main/docs/crop.png)
+
+<sub>A back whose card is squashed to 1011 × 578 px in the photo. Each corner sits on the card's
+corner, and the magnifier shows the one being placed.</sub>
 
 **Scale is measured, not eyeballed.** The Align panel scans both cropped sides for where printed
 content begins, draws each as an outline — front in red, back in blue — and reports the difference
@@ -75,7 +88,8 @@ explicit transformation matrix. No library, no rounding through a rasteriser. Ve
 - **Alignment measurement** — content-edge detection with per-edge millimetre readout, a one-click
   match, and overlay / difference / A-B flip views
 - **Printer calibration sheet** — one scrap page tells you your printer's flip behaviour, for good
-- **Crop tool** locked to the real 85.6 × 54 mm ID-1 aspect, with straighten and photo clean-up
+- **Four-corner crop** with perspective correction: drag each corner onto the card's corner, with a
+  magnifier while you drag. Angled or squashed photos come out exactly 85.6 × 54 mm
 - **Scan or phone photo** — EXIF-aware, with brightness/contrast/grayscale for a clean copy
 - **Follows your system theme**, with a toggle that persists — and releases back to automatic when your choice matches the OS again
 - **Nothing leaves the browser** — no network calls anywhere in the source
@@ -93,8 +107,9 @@ open index.html          # or just double-click it
 ### Getting a good result
 
 1. **Capture both sides.** A flatbed scan is best; a phone photo works if you crop carefully.
-2. **Crop to the card's edge.** The box is locked to the correct aspect — put it on the card's
-   actual border, not roughly around it.
+2. **Put each corner on the card's corner.** Drag the four handles onto the card's actual corners,
+   not roughly around it. If the card already fills the photo, drag each handle past the edge and it
+   pins to the image corner.
 3. **Check the overlay.** Switch to *Edges*. Front is red, back is blue, shared edges go dark.
    If the outlines don't sit on each other, fix it with the size slider before printing.
 4. **Calibrate once.** Hit *Test sheet*, print page 1, reinsert the paper the way you intend
@@ -125,9 +140,12 @@ re-encoding, no decompression — and shared across both pages rather than dupli
 preview shows — an easy thing to get 180° wrong, and invisible in a duplex proof because both
 sides rotate together.
 
-**The crop pipeline** draws through a canvas transform rather than a source rectangle, so the
-crop window may extend past the image edge. Anything outside stays white instead of silently
-distorting the card.
+**The crop pipeline** maps the output card onto the four crop corners with a projective transform
+(`squareToQuad`) and fills every output pixel by inverse mapping with bilinear sampling. When the card
+spans far more pixels than the 300 dpi output, it samples a smoothed, downscaled copy so fine print
+doesn't alias. The Align panel's size and nudge are a similarity in output space, and folding that into
+the projective map gives another projective map, so `applyAdj` carries them as four new corners. Anything
+outside the photo stays white instead of silently distorting the card.
 
 **N-up registration** only works if the set of occupied grid cells is symmetric about the page
 centre — otherwise mirroring puts backs where no front was printed. Column count depends on both
@@ -154,7 +172,7 @@ npm install playwright
 node test/verify.js
 ```
 
-74 assertions. The suite drives the real UI in headless Chromium and measures the real PDF with
+84 assertions. The suite drives the real UI in headless Chromium and measures the real PDF with
 `pdftoppm` (poppler-utils) plus Pillow/NumPy. It checks:
 
 - **Registration** — un-mirroring every back position lands on a front, swept across all 20
@@ -168,6 +186,9 @@ node test/verify.js
   count are all checked against it. A custom sheet is driven through the inputs, including an
   absurd value to confirm it is clamped rather than obeyed
 - **Bounds** — no card outside the 6 mm printable margin, in any configuration
+- **Four-corner crop** — real handle drags move only their own corner, pin to the photo edge, and
+  can't fold the frame. A squashed back cropped by its corners measures the same as the front with no
+  align-panel help, and a card shot at an angle fills the printed box edge to edge
 - **Alignment controls** — the size slider changes only the targeted side, reset restores
   exactly, nudge steps land on 0.25 and 1 mm
 - **The screenshots tell the truth** — the suite asserts the specimen back really is mis-scaled
@@ -177,7 +198,8 @@ node test/verify.js
   survives a reload, choosing what the OS already prefers releases the override, and everything
   still works with `localStorage` throwing
 - **Robustness** — 1×1 images, non-image files, removing a side mid-edit, the flip timer
-  stopping when the panel hides, rapid mode switching, no horizontal overflow at 390 px
+  stopping when the panel hides, rapid mode switching, no horizontal overflow at 390 px, all four crop corners in view when
+  the editor opens on a phone
 
 It also regenerates every screenshot in `docs/` from that specimen card, so the images in
 this README cannot drift from what the app actually does.

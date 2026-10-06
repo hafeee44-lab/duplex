@@ -54,7 +54,7 @@ async function loadSides(page, cornerMark = false) {
     await page.waitForTimeout(450);
     await page.evaluate(side => {
       const c = window.__duplex.S[side];
-      c.crop = { x: 0, y: 0, w: c.work.width, h: c.work.height };
+      c.quad = window.__duplex.rectQuad(0, 0, c.work.width, c.work.height);
       window.__duplex.bake(c);
     }, side);
     await page.click('#edDone');
@@ -189,13 +189,34 @@ async function loadSpecimen(page, looseBack) {
     await page.waitForTimeout(480);
     await page.evaluate(side => {
       const c = window.__duplex.S[side];
-      c.crop = { x: 0, y: 0, w: c.work.width, h: c.work.height };
+      c.quad = window.__duplex.rectQuad(0, 0, c.work.width, c.work.height);
       window.__duplex.bake(c);
     }, side);
     await page.click('#edDone');
     await page.waitForTimeout(200);
   }
 }
+/* load one side and leave its editor open, as a real upload does */
+async function loadOpen(page, side, url, name) {
+  await page.evaluate(async ([side, url, name]) => {
+    const blob = await (await fetch(url)).blob();
+    window.__duplex.loadFile(new File([blob], name, { type: blob.type }), side);
+  }, [side, url, name]);
+  await page.waitForTimeout(480);
+}
+/* drag one crop corner by its real handle onto a point of the photo, given in
+   work-canvas pixels */
+async function dragCorner(page, side, i, x, y, hold = false) {
+  const h = await page.locator(`#cropSvg [data-corner="${i}"]`).boundingBox();
+  const cv = await page.locator('#stageCv').boundingBox();
+  const k = cv.width / await page.evaluate(s => window.__duplex.S[s].work.width, side);
+  await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(cv.x + x * k, cv.y + y * k, { steps: 8 });
+  if (!hold) await page.mouse.up();
+}
+const quadOf = (page, side) => page.evaluate(s => window.__duplex.S[s].quad.map(p => p.slice()), side);
+
 async function savePdf(page, file) {
   const b64 = await page.evaluate(async () => {
     const d = window.__duplex.currentDoc();
@@ -596,6 +617,91 @@ async function themeSuite(browser, ok) {
   ok('copy-crop is offered when both scans match in size', !(await page.isDisabled('#copyCrop')));
   clean();
 
+  /* ------------------------------------------------------------ crop */
+  /* The failure this guards: a back whose card is not 85.6 : 54 in the photo.
+     An aspect-locked box can only overshoot one axis or cut the other, so that
+     side prints at a different size from its partner. Four corners fix it at
+     the source, with no help from the align panel. */
+  console.log('\nFour-corner crop');
+  await page.evaluate(() => {
+    ['front', 'back'].forEach(sd => document.querySelector('#slot-' + sd + ' [data-act="remove"]')?.click());
+  });
+  await page.waitForTimeout(250);
+  await loadOpen(page, 'front', await page.evaluate(drawSpecimen, ['front', false]), 'front.jpg');
+  await page.evaluate(() => {
+    const c = window.__duplex.S.front;
+    c.quad = window.__duplex.rectQuad(0, 0, c.work.width, c.work.height);
+  });
+  await page.click('#edDone'); await page.waitForTimeout(200);
+  /* the loose back: card drawn at 0,30 → 1011,608 — squashed to 1011 × 578 */
+  await loadOpen(page, 'back', await page.evaluate(drawSpecimen, ['back', true]), 'back.jpg');
+  await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+
+  const q0 = await quadOf(page, 'back');
+  await dragCorner(page, 'back', 0, 0, 30); await page.waitForTimeout(80);
+  const q1 = await quadOf(page, 'back');
+  ok('dragging one corner moves only that corner',
+     [1, 2, 3].every(i => near(q1[i][0], q0[i][0], 0.01) && near(q1[i][1], q0[i][1], 0.01)) &&
+     near(q1[0][0], 0, 2) && near(q1[0][1], 30, 2), JSON.stringify([q0[0], q1[0]]));
+
+  await dragCorner(page, 'back', 1, 1300, -260); await page.waitForTimeout(80);
+  const W = await page.evaluate(() => window.__duplex.S.back.work.width);
+  const q2 = await quadOf(page, 'back');
+  ok('overshooting the photo pins the corner to its edge',
+     near(q2[1][0], W, 0.01) && near(q2[1][1], 0, 0.01), JSON.stringify(q2[1]));
+
+  const before2 = (await quadOf(page, 'back'))[2];
+  await dragCorner(page, 'back', 2, 5, 5); await page.waitForTimeout(80);
+  ok('a corner cannot fold the frame into a bow-tie', await page.evaluate(() =>
+     window.__duplex.quadOk(window.__duplex.S.back.quad, 1)));
+  await dragCorner(page, 'back', 2, before2[0], before2[1]); await page.waitForTimeout(80);
+
+  /* now the honest crop: each corner onto the card's own corner */
+  await dragCorner(page, 'back', 1, 1011, 30);
+  await dragCorner(page, 'back', 2, 1011, 608);
+  await dragCorner(page, 'back', 3, 0, 608, true);
+  await page.waitForTimeout(120);
+  ok('the loupe shows while a corner is held', await page.isVisible('#loupe'));
+  await page.locator('#stage').screenshot({ path: path.resolve(__dirname, '..', 'docs', 'crop.png') });
+  await page.mouse.up(); await page.waitForTimeout(80);
+  ok('and hides on release', await page.isHidden('#loupe'));
+  await page.click('#edDone'); await page.waitForTimeout(500);
+
+  const legend = (await page.textContent('#alignLegend')).replace(/\s+/g, ' ').trim();
+  ok('a squashed back, cropped by its corners, measures the same as the front', /agree/.test(legend), legend);
+  const hh = await cardHeights(page);
+  ok('its card height matches the front to 0.3 mm', near(hh.back, hh.front, 0.3),
+     `${hh.front.toFixed(2)} / ${hh.back.toFixed(2)} mm`);
+  ok('with no align-panel correction applied', await page.evaluate(() => {
+    const a = window.__duplex.S.back.adj; return a.s === 1 && a.dx === 0 && a.dy === 0;
+  }));
+
+  /* perspective: a card shot at an angle is a trapezoid, not a rectangle */
+  const persp = await page.evaluate(() => {
+    const c = document.createElement('canvas'); c.width = 1200; c.height = 800;
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, 1200, 800);
+    g.fillStyle = '#000'; g.beginPath();
+    g.moveTo(140, 90); g.lineTo(1080, 40); g.lineTo(1130, 720); g.lineTo(60, 650); g.closePath(); g.fill();
+    return c.toDataURL('image/png');
+  });
+  await loadOpen(page, 'back', persp, 'angle.png');
+  await page.evaluate(() => { window.__duplex.S.back.quad = [[140, 90], [1080, 40], [1130, 720], [60, 650]]; });
+  await page.click('#edDone'); await page.waitForTimeout(300);
+  const cover = await page.evaluate(() => {
+    const o = window.__duplex.S.back.out, d = o.getContext('2d').getImageData(0, 0, o.width, o.height).data;
+    const W = o.width, H = o.height, dark = (x, y) => d[(y * W + x) * 4] < 128;
+    let all = 0; for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (dark(x, y)) all++;
+    let rim = 0, n = 0;
+    for (let x = 0; x < W; x++) { n += 2; rim += dark(x, 1) + dark(x, H - 2); }
+    for (let y = 0; y < H; y++) { n += 2; rim += dark(1, y) + dark(W - 2, y); }
+    return { all: all / (W * H), rim: rim / n };
+  });
+  ok('a card shot at an angle fills the 85.6 × 54 mm box edge to edge',
+     cover.all > 0.995 && cover.rim > 0.99,
+     `filled ${(cover.all * 100).toFixed(2)}%, one pixel in from the edge ${(cover.rim * 100).toFixed(2)}%`);
+  clean();
+
   /* ------------------------------------------------------------ robustness */
   console.log('\nRobustness');
   await page.evaluate(() => new Promise(res => {
@@ -647,6 +753,16 @@ async function themeSuite(browser, ok) {
   const overflow = await page.evaluate(() =>
     document.documentElement.scrollWidth - document.documentElement.clientWidth);
   ok('no horizontal overflow at 390 px', overflow <= 1, `${overflow}px`);
+  await loadOpen(page, 'back', await page.evaluate(drawTestCard, ['B', false]), 'phone.jpg');
+  const hidden = await page.evaluate(() => {
+    const head = document.querySelector('.modal .mhead').getBoundingClientRect().bottom;
+    return [...document.querySelectorAll('#cropSvg [data-corner] .dot')].filter(d => {
+      const r = d.getBoundingClientRect(), y = (r.top + r.bottom) / 2;
+      return y < head || y > window.innerHeight;
+    }).length;
+  });
+  ok('on a phone, the editor opens with all four corners in view', hidden === 0, `${hidden} hidden`);
+  await page.click('#edDone'); await page.waitForTimeout(200);
   await page.setViewportSize({ width: 1400, height: 1000 }); await page.waitForTimeout(450);
   clean();
 
@@ -714,7 +830,7 @@ async function themeSuite(browser, ok) {
   await page.evaluate(restick);
 
   ok('screenshots written to docs/',
-     ['hero-dark.png','hero-light.png','align-before.png','align-after.png','sheet.png']
+     ['hero-dark.png','hero-light.png','align-before.png','align-after.png','sheet.png','crop.png']
      .every(f => fs.existsSync(path.join(docs, f))));
   clean();
 

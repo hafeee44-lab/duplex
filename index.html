@@ -308,14 +308,17 @@ input[type=range]::-moz-range-thumb{width:15px;height:15px;border-radius:50%;bac
                    linear-gradient(45deg,#191d23 25%,transparent 25%,transparent 75%,#191d23 75%);
   background-size:18px 18px;background-position:0 0,9px 9px}
 #stageCv{display:block;max-width:100%}
-#cropBox{position:absolute;border:1.5px solid #fff;box-shadow:0 0 0 9999px rgba(8,10,14,.62);cursor:move}
-#cropBox .h{position:absolute;width:14px;height:14px;background:#fff;border-radius:3px;
-  box-shadow:0 1px 3px rgba(0,0,0,.5)}
-#cropBox .h.nw{left:-7px;top:-7px;cursor:nwse-resize}
-#cropBox .h.ne{right:-7px;top:-7px;cursor:nesw-resize}
-#cropBox .h.sw{left:-7px;bottom:-7px;cursor:nesw-resize}
-#cropBox .h.se{right:-7px;bottom:-7px;cursor:nwse-resize}
-#cropBox .g{position:absolute;background:rgba(255,255,255,.28)}
+#cropSvg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+#cropSvg .dim{fill:rgba(8,10,14,.62);pointer-events:none}
+#cropSvg .grid{fill:none;stroke:rgba(255,255,255,.28);stroke-width:1;pointer-events:none}
+#cropSvg .frame{fill:none;stroke:#fff;stroke-width:1.5;pointer-events:all;cursor:move}
+#cropSvg [data-corner]{cursor:crosshair}
+#cropSvg [data-corner] .hit{fill:transparent}
+#cropSvg [data-corner] .dot{fill:#fff;stroke:rgba(0,0,0,.45);stroke-width:1;
+  filter:drop-shadow(0 1px 2px rgba(0,0,0,.5))}
+#loupe{position:absolute;top:10px;left:10px;width:132px;height:132px;border-radius:10px;
+  border:2px solid #fff;box-shadow:0 6px 20px rgba(0,0,0,.5);pointer-events:none;z-index:3}
+#loupe.right{left:auto;right:10px}
 .ctrls{padding:17px 18px;display:grid;grid-template-columns:1fr 1fr;gap:17px 24px;
   border-top:1px solid var(--line)}
 @media (max-width:720px){.ctrls{grid-template-columns:1fr}}
@@ -657,13 +660,16 @@ input[type=range]::-moz-range-thumb{width:15px;height:15px;border-radius:50%;bac
     </div>
     <div class="stage" id="stage">
       <canvas id="stageCv"></canvas>
-      <div id="cropBox">
-        <div class="g" style="left:33.33%;top:0;width:1px;height:100%"></div>
-        <div class="g" style="left:66.66%;top:0;width:1px;height:100%"></div>
-        <div class="g" style="top:33.33%;left:0;height:1px;width:100%"></div>
-        <div class="g" style="top:66.66%;left:0;height:1px;width:100%"></div>
-        <div class="h nw"></div><div class="h ne"></div><div class="h sw"></div><div class="h se"></div>
-      </div>
+      <svg id="cropSvg" aria-hidden="true">
+        <path class="dim" fill-rule="evenodd"/>
+        <path class="grid"/>
+        <polygon class="frame"/>
+        <g data-corner="0"><circle class="hit" r="20"/><circle class="dot" r="7"/></g>
+        <g data-corner="1"><circle class="hit" r="20"/><circle class="dot" r="7"/></g>
+        <g data-corner="2"><circle class="hit" r="20"/><circle class="dot" r="7"/></g>
+        <g data-corner="3"><circle class="hit" r="20"/><circle class="dot" r="7"/></g>
+      </svg>
+      <canvas id="loupe" class="hidden"></canvas>
     </div>
     <div class="ctrls">
       <div class="field" style="grid-column:1/-1">
@@ -692,8 +698,8 @@ input[type=range]::-moz-range-thumb{width:15px;height:15px;border-radius:50%;bac
       </div>
     </div>
     <div class="mfoot">
-      <span class="hintx">Crop tight to the card's edge — the box is locked to the real 85.6 × 54 mm shape.
-        Arrow keys nudge the box.</span>
+      <span class="hintx">Drag each corner onto the card's own corner. Whatever shape the card has in
+        the photo, those four points become exactly 85.6 × 54 mm. Arrow keys nudge the frame.</span>
       <button class="primary" id="edDone"><svg class="ic"><use href="#i-check"/></svg>Done</button>
     </div>
   </div>
@@ -748,7 +754,7 @@ var raf = function(fn){ return window.requestAnimationFrame(fn); };
 /* ------------------------------------------------------- state */
 function newCard(){
   return { src:null, work:null, rot:0, angle:0, bright:0, contrast:0, gray:false,
-           crop:null, baseCrop:null, adj:{ s:1, dx:0, dy:0 },
+           quad:null, baseQuad:null, adj:{ s:1, dx:0, dy:0 },
            out:null, x:0, y:0 };
 }
 var S = {
@@ -887,7 +893,7 @@ function loadFile(file, side){
     var c = S[side];
     if(c.src && c.src.close) { try{ c.src.close(); }catch(e){} }
     c.src=bmp; c.rot=0; c.angle=0; c.bright=0; c.contrast=0; c.gray=false;
-    c.crop=null; c.baseCrop=null; c.adj={s:1,dx:0,dy:0};
+    c.quad=null; c.baseQuad=null; c.adj={s:1,dx:0,dy:0};
     rebuildWork(c); resetCrop(c); bake(c); render(c);
     paintSlot(side); buildSheets(); syncAlign(); openEditor(side);
   };
@@ -921,22 +927,69 @@ function rebuildWork(c){
   g.imageSmoothingQuality='high';
   g.drawImage(c.src, -sw/2, -sh/2, sw, sh);
   g.restore();
-  c.work = cv;
+  c.work = cv; c.workSc = sc; c.workId = ++workSeq; c.srcCache = null;
 }
+var workSeq = 0;
+
+/* ------------------------------------------------------- crop quad
+   The crop is four free corners — TL, TR, BR, BL, in work-canvas pixels —
+   not an aspect-locked box. A card photographed at an angle, or squashed by a
+   scanner app, is not 85.6 : 54 in the photo, and a box that can only grow
+   evenly can never fit it: it overshoots one axis or cuts the other, and that
+   side prints at a different size from its partner. Four corners mapped onto
+   the card's outline come out exactly 85.6 × 54 mm whatever shape they held. */
+function rectQuad(x, y, w, h){ return [[x,y],[x+w,y],[x+w,y+h],[x,y+h]]; }
+function copyQuad(q){ return q.map(function(p){ return [p[0], p[1]]; }); }
+function dist(a, b){ return Math.hypot(b[0]-a[0], b[1]-a[1]); }
+/* projective map of the unit square onto q (Heckbert): (0,0)→q[0], (1,0)→q[1],
+   (1,1)→q[2], (0,1)→q[3]. null for a degenerate quad. */
+function squareToQuad(q){
+  var x0=q[0][0], y0=q[0][1], x1=q[1][0], y1=q[1][1],
+      x2=q[2][0], y2=q[2][1], x3=q[3][0], y3=q[3][1];
+  var dx1=x1-x2, dx2=x3-x2, dx3=x0-x1+x2-x3;
+  var dy1=y1-y2, dy2=y3-y2, dy3=y0-y1+y2-y3;
+  var den = dx1*dy2 - dx2*dy1;
+  if(!den || !isFinite(den)) return null;
+  var g = (dx3*dy2 - dx2*dy3)/den, h = (dx1*dy3 - dx3*dy1)/den;
+  return { a:x1-x0+g*x1, b:x3-x0+h*x3, c:x0,
+           d:y1-y0+g*y1, e:y3-y0+h*y3, f:y0, g:g, h:h };
+}
+function mapUV(m, u, v){
+  var w = m.g*u + m.h*v + 1;
+  return [(m.a*u + m.b*v + m.c)/w, (m.d*u + m.e*v + m.f)/w];
+}
+/* convex, clockwise on screen, and no side shorter than minSide — so a corner
+   can never be dragged across the frame into a bow-tie */
+function quadOk(q, minSide){
+  for(var i=0;i<4;i++){
+    var a=q[i], b=q[(i+1)%4], c=q[(i+2)%4];
+    if(dist(a, b) < minSide) return false;
+    if((b[0]-a[0])*(c[1]-b[1]) - (b[1]-a[1])*(c[0]-b[0]) <= 0) return false;
+  }
+  return true;
+}
+function minSide(c){ return Math.min(MIN_CROP/3, c.work.width/4, c.work.height/4); }
 function resetCrop(c){
   if(!c.work) return;
   var W=c.work.width, H=c.work.height, w=W, h=w/RATIO;
   if(h>H){ h=H; w=h*RATIO; }
   w*=0.94; h*=0.94;
-  c.crop = { x:(W-w)/2, y:(H-h)/2, w:w, h:h };
+  c.quad = rectQuad((W-w)/2, (H-h)/2, w, h);
 }
-function fixCrop(c){
-  if(!c.crop||!c.work) return;
-  var W=c.work.width, H=c.work.height, r=c.crop;
-  r.w = clamp(r.w, Math.min(MIN_CROP, W), W); r.h = r.w/RATIO;
-  if(r.h>H){ r.h=H; r.w=r.h*RATIO; }
-  r.x = clamp(r.x, 0, Math.max(0, W-r.w));
-  r.y = clamp(r.y, 0, Math.max(0, H-r.h));
+/* corners live on the image; dragging past an edge pins to it, which makes a
+   card that already fills the photo a matter of overshooting all four */
+function fixQuad(c){
+  if(!c.quad||!c.work) return;
+  var W=c.work.width, H=c.work.height;
+  c.quad.forEach(function(p){ p[0] = clamp(p[0], 0, W); p[1] = clamp(p[1], 0, H); });
+  if(!quadOk(c.quad, minSide(c))) resetCrop(c);
+}
+function moveQuad(c, dx, dy){
+  var q=c.quad, W=c.work.width, H=c.work.height;
+  var xs=q.map(function(p){ return p[0]; }), ys=q.map(function(p){ return p[1]; });
+  dx = clamp(dx, -Math.min.apply(null, xs), W - Math.max.apply(null, xs));
+  dy = clamp(dy, -Math.min.apply(null, ys), H - Math.max.apply(null, ys));
+  q.forEach(function(p){ p[0]+=dx; p[1]+=dy; });
 }
 function applyFilters(g, w, h, c){
   if(!(c.bright||c.contrast||c.gray)) return;
@@ -951,37 +1004,98 @@ function applyFilters(g, w, h, c){
   }
   g.putImageData(d,0,0);
 }
+/* Pixels to sample from. When the card spans far more pixels than the 300 dpi
+   output, point-sampling the full work canvas would alias fine print, so a
+   smoothed copy near output resolution is cached per work canvas and step. */
+function sourceFor(c){
+  var q = c.quad;
+  var span = Math.max((dist(q[0],q[1]) + dist(q[3],q[2])) / 2 / OUT_W,
+                      (dist(q[0],q[3]) + dist(q[1],q[2])) / 2 / OUT_H);
+  var k = span > 1.5 ? Math.floor(span / 1.25 * 4) / 4 : 1;
+  var key = c.workId + ':' + k;
+  if(!c.srcCache || c.srcCache.key !== key){
+    var cv = c.work;
+    if(k > 1){
+      cv = document.createElement('canvas');
+      cv.width  = Math.max(1, Math.round(c.work.width  / k));
+      cv.height = Math.max(1, Math.round(c.work.height / k));
+      var g = cv.getContext('2d');
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(c.work, 0, 0, cv.width, cv.height);
+    }
+    c.srcCache = { key:key, w:cv.width, h:cv.height,
+                   sx:cv.width / c.work.width, sy:cv.height / c.work.height,
+                   data:cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data };
+  }
+  return c.srcCache;
+}
+/* Inverse mapping: every output pixel asks the quad's projective map where it
+   came from and takes a bilinear sample there. Anything beyond the photo is
+   white, as before; the half pixel just past its edge repeats the edge, so a
+   corner pinned to the image corner loses nothing. */
+function warp(o, src, m){
+  var d=src.data, SW=src.w, SH=src.h;
+  var a=m.a*src.sx, b=m.b*src.sx, c0=m.c*src.sx,
+      dd=m.d*src.sy, e=m.e*src.sy, f=m.f*src.sy, mg=m.g, mh=m.h;
+  var i = 0;
+  for(var y=0; y<OUT_H; y++){
+    var v = (y + 0.5) / OUT_H;
+    for(var x=0; x<OUT_W; x++, i+=4){
+      var u = (x + 0.5) / OUT_W, w = mg*u + mh*v + 1;
+      var px = (a*u + b*v + c0)/w - 0.5, py = (dd*u + e*v + f)/w - 0.5;
+      if(px < 0 && px >= -0.5) px = 0; else if(px > SW-1 && px <= SW-0.5) px = SW-1;
+      if(py < 0 && py >= -0.5) py = 0; else if(py > SH-1 && py <= SH-0.5) py = SH-1;
+      var x0 = Math.floor(px), y0 = Math.floor(py), fx = px - x0, fy = py - y0;
+      if(x0 >= 0 && y0 >= 0 && x0 < SW-1 && y0 < SH-1){
+        var p = (y0*SW + x0)*4, q = p + SW*4;
+        var w00=(1-fx)*(1-fy), w10=fx*(1-fy), w01=(1-fx)*fy, w11=fx*fy;
+        o[i]   = d[p]  *w00 + d[p+4]*w10 + d[q]  *w01 + d[q+4]*w11;
+        o[i+1] = d[p+1]*w00 + d[p+5]*w10 + d[q+1]*w01 + d[q+5]*w11;
+        o[i+2] = d[p+2]*w00 + d[p+6]*w10 + d[q+2]*w01 + d[q+6]*w11;
+      } else {
+        var r=0, gg=0, bb=0;
+        for(var t=0; t<4; t++){
+          var tx = x0 + (t&1), ty = y0 + (t>>1);
+          var wt = ((t&1) ? fx : 1-fx) * ((t>>1) ? fy : 1-fy);
+          if(tx >= 0 && ty >= 0 && tx < SW && ty < SH){
+            var k = (ty*SW + tx)*4; r += d[k]*wt; gg += d[k+1]*wt; bb += d[k+2]*wt;
+          } else { r += 255*wt; gg += 255*wt; bb += 255*wt; }
+        }
+        o[i] = r; o[i+1] = gg; o[i+2] = bb;
+      }
+      o[i+3] = 255;
+    }
+  }
+}
 function render(c){
-  if(!c.work||!c.crop||!(c.crop.w>0)||!(c.crop.h>0)) return;
+  if(!c.work||!c.quad) return;
   var cv = c.out || document.createElement('canvas');
   cv.width=OUT_W; cv.height=OUT_H;
   var g = cv.getContext('2d');
-  g.fillStyle='#fff'; g.fillRect(0,0,OUT_W,OUT_H);
-  g.imageSmoothingQuality='high';
-  /* drawn through a transform, not a source rect, so the crop window may sit
-     partly outside the image — anything beyond it simply stays white */
-  g.save();
-  g.scale(OUT_W / c.crop.w, OUT_H / c.crop.h);
-  g.translate(-c.crop.x, -c.crop.y);
-  g.drawImage(c.work, 0, 0);
-  g.restore();
+  var img = g.createImageData(OUT_W, OUT_H), m = squareToQuad(c.quad);
+  if(m) warp(img.data, sourceFor(c), m); else img.data.fill(255);
+  g.putImageData(img, 0, 0);
   applyFilters(g, OUT_W, OUT_H, c);
   c.out = cv;
 }
-/* baseCrop is whatever the crop tool last produced; adj nudges the card inside
+/* baseQuad is whatever the crop tool last produced; adj nudges the card inside
    its printed box without disturbing that baseline, so it stays reversible. */
 function bake(c){
-  if(!c.crop) return;
-  c.baseCrop = { x:c.crop.x, y:c.crop.y, w:c.crop.w, h:c.crop.h };
+  if(!c.quad) return;
+  c.baseQuad = copyQuad(c.quad);
   c.adj = { s:1, dx:0, dy:0 };
 }
+/* Zoom and nudge act on the printed box, about its centre. Undoing them for
+   each corner of the box says which point of the baseline lands there; a
+   projective map composed with that similarity is still projective, so four
+   corners carry it exactly. */
 function applyAdj(c){
-  if(!c.baseCrop) return;
-  var b = c.baseCrop, s = clamp(c.adj.s, 0.2, 5);
-  var w = b.w / s, h = w / RATIO;
-  var cx = b.x + b.w/2, cy = b.y + b.h/2;
-  var pxmm = w / CARD_W;
-  c.crop = { x: cx - w/2 - c.adj.dx*pxmm, y: cy - h/2 - c.adj.dy*pxmm, w:w, h:h };
+  if(!c.baseQuad) return;
+  var m = squareToQuad(c.baseQuad); if(!m) return;
+  var s = clamp(c.adj.s, 0.2, 5), ox = c.adj.dx / CARD_W, oy = c.adj.dy / CARD_H;
+  c.quad = [[0,0],[1,0],[1,1],[0,1]].map(function(p){
+    return mapUV(m, 0.5 + (p[0] - 0.5 - ox)/s, 0.5 + (p[1] - 0.5 - oy)/s);
+  });
   render(c);
 }
 
@@ -1054,7 +1168,7 @@ function openEditor(side){
   ed.side = side;
   var c = S[side];
   if(!c.work) return;
-  bake(c); fixCrop(c);
+  bake(c); fixQuad(c);
   $('#edTitle').textContent = side==='front' ? 'Adjust the front' : 'Adjust the back';
   $('#sAngle').value=c.angle; $('#vAngle').textContent=(+c.angle).toFixed(1)+'°';
   $('#sBright').value=c.bright; $('#vBright').textContent=c.bright;
@@ -1063,7 +1177,10 @@ function openEditor(side){
   $('#veil').classList.add('on');
   setInert(true);
   drawStage();
-  $('#edDone').focus();
+  /* on a short screen the modal scrolls; focusing Done must not scroll the
+     top corners of the photo under the sticky header */
+  $('#veil .modal').scrollTop = 0;
+  $('#edDone').focus({ preventScroll:true });
 }
 function closeEditor(){
   $('#veil').classList.remove('on');
@@ -1093,44 +1210,83 @@ function drawStage(){
 }
 function positionCropBox(){
   if(!ed.side) return;
-  var c = S[ed.side]; if(!c.crop) return;
-  fixCrop(c);
-  var cv = $('#stageCv'), box = $('#cropBox');
-  box.style.left   = (cv.offsetLeft + c.crop.x*ed.scale)+'px';
-  box.style.top    = (cv.offsetTop  + c.crop.y*ed.scale)+'px';
-  box.style.width  = (c.crop.w*ed.scale)+'px';
-  box.style.height = (c.crop.h*ed.scale)+'px';
+  var c = S[ed.side]; if(!c.quad) return;
+  fixQuad(c);
+  var cv = $('#stageCv'), svg = $('#cropSvg'), st = $('#stage');
+  var ox = cv.offsetLeft, oy = cv.offsetTop, k = ed.scale;
+  var pts = c.quad.map(function(p){ return [ox + p[0]*k, oy + p[1]*k]; });
+  var poly = pts.map(function(p){ return p[0].toFixed(1) + ',' + p[1].toFixed(1); });
+  $('.dim', svg).setAttribute('d', 'M0 0H' + st.clientWidth + 'V' + st.clientHeight + 'H0Z' +
+                                   'M' + poly.join('L') + 'Z');
+  $('.frame', svg).setAttribute('points', poly.join(' '));
+  /* thirds drawn through the same projective map, so they follow the card */
+  var m = squareToQuad(pts), gd = '';
+  if(m) [1/3, 2/3].forEach(function(t){
+    gd += 'M' + mapUV(m, t, 0) + 'L' + mapUV(m, t, 1) + 'M' + mapUV(m, 0, t) + 'L' + mapUV(m, 1, t);
+  });
+  $('.grid', svg).setAttribute('d', gd);
+  $$('[data-corner]', svg).forEach(function(h, i){
+    h.setAttribute('transform', 'translate(' + pts[i][0] + ' ' + pts[i][1] + ')');
+  });
+}
+/* A magnified view of the corner being dragged, kept on the far side of the
+   stage from it so a finger never covers what it is placing. */
+var LOUPE = 132, LOUPE_ZOOM = 4;
+function showLoupe(i){
+  var c = S[ed.side], lp = $('#loupe'); if(!c || !c.quad) return;
+  var dpr = window.devicePixelRatio || 1, n = Math.round(LOUPE*dpr);
+  if(lp.width !== n){ lp.width = n; lp.height = n; }
+  var p = c.quad[i], z = ed.scale*LOUPE_ZOOM*dpr, half = n/2/z;
+  var g = lp.getContext('2d');
+  g.fillStyle = '#14171c'; g.fillRect(0, 0, n, n);
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(c.work, p[0]-half, p[1]-half, half*2, half*2, 0, 0, n, n);
+  var at = function(q){ return [(q[0]-p[0])*z + n/2, (q[1]-p[1])*z + n/2]; };
+  var a = at(c.quad[(i+3)%4]), b = at(c.quad[(i+1)%4]), mid = n/2, arm = 9*dpr;
+  [['rgba(0,0,0,.55)', 3], ['#fff', 1.4]].forEach(function(s){
+    g.strokeStyle = s[0]; g.lineWidth = s[1]*dpr;
+    g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(mid, mid); g.lineTo(b[0], b[1]); g.stroke();
+  });
+  g.strokeStyle = '#ff3355'; g.lineWidth = 1.2*dpr;
+  g.beginPath(); g.moveTo(mid-arm, mid); g.lineTo(mid+arm, mid);
+  g.moveTo(mid, mid-arm); g.lineTo(mid, mid+arm); g.stroke();
+  var leftHalf = $('#stageCv').offsetLeft + p[0]*ed.scale < $('#stage').clientWidth/2;
+  lp.classList.toggle('right', leftHalf);
+  lp.classList.remove('hidden');
 }
 (function cropDrag(){
-  var box=$('#cropBox'), mode=null, sx=0, sy=0, start=null;
-  box.addEventListener('pointerdown', function(e){
-    if(!ed.side || !S[ed.side].crop) return;
-    var t=e.target;
-    mode = t.classList.contains('h') ? t.className.split(' ')[1] : 'move';
-    sx=e.clientX; sy=e.clientY;
-    start={ x:S[ed.side].crop.x, y:S[ed.side].crop.y, w:S[ed.side].crop.w, h:S[ed.side].crop.h };
-    box.setPointerCapture(e.pointerId); e.preventDefault();
+  var svg=$('#cropSvg'), mode=null, sx=0, sy=0, start=null;
+  svg.addEventListener('pointerdown', function(e){
+    if(!ed.side || !S[ed.side].quad) return;
+    var h = e.target.closest('[data-corner]');
+    if(h) mode = +h.dataset.corner;
+    else if(e.target.classList.contains('frame')) mode = 'move';
+    else return;
+    sx=e.clientX; sy=e.clientY; start=copyQuad(S[ed.side].quad);
+    svg.setPointerCapture(e.pointerId); e.preventDefault();
+    if(mode !== 'move') showLoupe(mode);
   });
-  box.addEventListener('pointermove', function(e){
-    if(!mode||!ed.side) return;
+  svg.addEventListener('pointermove', function(e){
+    if(mode===null||!ed.side) return;
     var c=S[ed.side];
-    if(!c.crop || !c.work){ mode=null; return; }
+    if(!c.quad || !c.work){ mode=null; return; }
     var dx=(e.clientX-sx)/ed.scale, dy=(e.clientY-sy)/ed.scale;
-    if(mode==='move'){ c.crop.x=start.x+dx; c.crop.y=start.y+dy; }
+    if(mode==='move'){ c.quad=copyQuad(start); moveQuad(c, dx, dy); }
     else{
-      var d = (mode==='se'||mode==='ne') ? dx : -dx;
-      var w = clamp(start.w+d, Math.min(MIN_CROP, c.work.width), c.work.width), h = w/RATIO;
-      if(h>c.work.height){ h=c.work.height; w=h*RATIO; }
-      var ax = (mode==='se'||mode==='ne') ? start.x : start.x+start.w;
-      var ay = (mode==='se'||mode==='sw') ? start.y : start.y+start.h;
-      c.crop.w=w; c.crop.h=h;
-      c.crop.x = (mode==='se'||mode==='ne') ? ax : ax-w;
-      c.crop.y = (mode==='se'||mode==='sw') ? ay : ay-h;
+      /* only this corner moves; a position that would fold the frame is
+         refused, and the corner waits at its last good spot */
+      var q = copyQuad(start);
+      q[mode] = [clamp(start[mode][0]+dx, 0, c.work.width), clamp(start[mode][1]+dy, 0, c.work.height)];
+      if(quadOk(q, minSide(c))) c.quad = q;
+      showLoupe(mode);
     }
-    fixCrop(c); positionCropBox();
+    positionCropBox();
   });
-  function up(e){ mode=null; try{ box.releasePointerCapture(e.pointerId); }catch(_){} }
-  box.addEventListener('pointerup',up); box.addEventListener('pointercancel',up);
+  function up(e){
+    mode=null; $('#loupe').classList.add('hidden');
+    try{ svg.releasePointerCapture(e.pointerId); }catch(_){}
+  }
+  svg.addEventListener('pointerup',up); svg.addEventListener('pointercancel',up);
 })();
 
 /* ------------------------------------------------------- sheets */
@@ -1737,7 +1893,7 @@ function afterAdjust(){
 function matchBounds(){
   var side = AL.target, other = side === 'back' ? 'front' : 'back';
   var to = S[side], ref = S[other];
-  if(!to.out || !ref.out || !to.baseCrop) return;
+  if(!to.out || !ref.out || !to.baseQuad) return;
   var rb = detectBounds(ref.out), tb = detectBounds(to.out);
   if(rb.empty || tb.empty || tb.h < 2 || tb.w < 2){
     say('Could not find enough content to match against.', 'bad'); return;
@@ -1815,13 +1971,13 @@ document.addEventListener('keydown', function(e){
   if(e.key==='Escape' && ed.side){ closeEditor(); return; }
   if(!ed.side) return;
   var c = S[ed.side];
-  if(!c || !c.crop) return;
+  if(!c || !c.quad) return;
   var map = {ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
   var mv = map[e.key];
   if(mv && document.activeElement && document.activeElement.tagName !== 'INPUT'){
     var step = (e.shiftKey ? 10 : 2);
-    c.crop.x += mv[0]*step; c.crop.y += mv[1]*step;
-    fixCrop(c); positionCropBox(); e.preventDefault();
+    moveQuad(c, mv[0]*step, mv[1]*step);
+    positionCropBox(); e.preventDefault();
   }
 });
 function rotate(dir){
@@ -1841,13 +1997,13 @@ $('#sAngle').addEventListener('input', function(e){
   if(aRaf) return;
   aRaf = raf(function(){
     aRaf = null;
-    var k = c.crop ? {cx:(c.crop.x+c.crop.w/2)/c.work.width,
-                      cy:(c.crop.y+c.crop.h/2)/c.work.height,
-                      rw:c.crop.w/c.work.width} : null;
+    var k = c.quad ? { q:copyQuad(c.quad), cx:c.work.width/2, cy:c.work.height/2, sc:c.workSc } : null;
     rebuildWork(c);
     if(k){
-      var w=k.rw*c.work.width, h=w/RATIO;
-      c.crop={ x:k.cx*c.work.width-w/2, y:k.cy*c.work.height-h/2, w:w, h:h };
+      /* the photo turns under a frame that holds still on screen; only the
+         work canvas's own downscale (it may change size) is carried over */
+      var r = c.workSc / k.sc, nx = c.work.width/2, ny = c.work.height/2;
+      c.quad = k.q.map(function(p){ return [nx + (p[0]-k.cx)*r, ny + (p[1]-k.cy)*r]; });
     } else resetCrop(c);
     drawStage();
   });
@@ -1919,8 +2075,8 @@ $('#resetAdj').addEventListener('click', function(){
 });
 $('#copyCrop').addEventListener('click', function(){
   var to = S[AL.target], from = S[AL.target === 'back' ? 'front' : 'back'];
-  if(!from.baseCrop) return;
-  to.baseCrop = { x:from.baseCrop.x, y:from.baseCrop.y, w:from.baseCrop.w, h:from.baseCrop.h };
+  if(!from.baseQuad) return;
+  to.baseQuad = copyQuad(from.baseQuad);
   to.adj = { s:1, dx:0, dy:0 };
   $('#aSize').value = 100;
   afterAdjust();
@@ -2001,7 +2157,8 @@ window.__duplex = { S:S, AL:AL, buildPdf:buildPdf, cmFor:cmFor, currentDoc:curre
                     gridInfo:gridInfo, duplexCountOk:duplexCountOk, cardRot:cardRot, dims:dims,
                     buildSheets:buildSheets, drawSheets:drawSheets, syncAlign:syncAlign,
                     renderAlign:renderAlign, buildCopies:buildCopies, mirrorPos:mirrorPos,
-                    CARD_W:CARD_W, CARD_H:CARD_H,
+                    CARD_W:CARD_W, CARD_H:CARD_H, rectQuad:rectQuad,
+                    squareToQuad:squareToQuad, mapUV:mapUV, quadOk:quadOk, render:render,
                     page:function(){ return { key:pageKey, w:PAGE_W, h:PAGE_H }; },
                     setPage:setPage, PAGES:PAGES };
 })();
